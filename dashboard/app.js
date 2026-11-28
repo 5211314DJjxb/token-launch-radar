@@ -28,7 +28,9 @@
   }
   // The model in one function: the page recomputes a row from the snapshot figures and checks the
   // number board.json carries, so the page's code and the board's data are visibly the same arithmetic.
-  // radar-2: growth, maturity (rising to 3 years, then slowly decaying), chain breadth and category.
+  // radar-3: growth, maturity (rising to 3 years, then slowly decaying), chain breadth, category,
+  // plus two within-category relative terms: share of the category's ranked TVL, and growth
+  // relative to the category's median growth.
   function maturityOf(age, model) {
     var a = age === null || age === undefined ? model.unknown_age_days : age;
     if (a <= model.maturity_days) return model.maturity_floor + (Math.min(Math.max(a, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
@@ -47,10 +49,23 @@
     if (c === 'liquid staking' || c === 'liquid restaking' || c === 'restaked btc') return 0.95;
     return 1.0;
   }
+  function categoryKey(row) { return row.category || 'Other'; }
+  function shareMultOf(row, model) {
+    var stats = (DATA.category_stats || {})[categoryKey(row)];
+    if (!stats || !stats.total_tvl) return 1;
+    return 1 + model.share_weight * (row.tvl_usd / stats.total_tvl);
+  }
+  function momentumMultOf(row, model) {
+    var stats = (DATA.category_stats || {})[categoryKey(row)];
+    var median = stats ? stats.median_growth : 0;
+    var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
+    var rel = Math.min(model.momentum_cap, Math.max(model.momentum_floor, growth - median));
+    return 1 + (rel / 100) * model.momentum_weight;
+  }
   function impliedOf(row, model) {
     var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
     var growthMult = 1 + (growth / 100) * model.growth_weight;
-    return Math.max(1, Math.round(row.tvl_usd * model.base_multiple * growthMult * maturityOf(row.age_days, model) * chainMultOf(row, model) * categoryMultOf(row)));
+    return Math.max(1, Math.round(row.tvl_usd * model.base_multiple * growthMult * maturityOf(row.age_days, model) * chainMultOf(row, model) * categoryMultOf(row) * shareMultOf(row, model) * momentumMultOf(row, model)));
   }
 
   function el(tag, attrs) {
@@ -199,10 +214,18 @@
   }
 
   function lede() {
+    var top = DATA.rows.slice(0, 3);
     return el('section', { class: 'lede' },
       el('div', null,
         el('h1', { text: DATA.watchlist_size + ' watchlist protocols, ranked by implied value' }),
-        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. The early radar adds ' + DATA.early_size + ' pre-token protocols below that floor, every rankable one in the snapshot. Implied value is a model, not a promise, and no token on record is not proof there is none.' })
+        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. The early radar adds ' + DATA.early_size + ' pre-token protocols below that floor, every rankable one in the snapshot. Implied value is a model, not a promise, and no token on record is not proof there is none.' }),
+        el('div', { class: 'top3' }, top.map(function (r) {
+          return el('button', { class: 'top3-card', type: 'button', onclick: function () { openDetail(r.slug); } },
+            el('span', { class: 'top3-rank', text: '#' + r.rank }),
+            el('span', { class: 'top3-name', text: r.name }),
+            el('span', { class: 'top3-value num', text: fmtUsd(r.implied_value_usd) })
+          );
+        }))
       ),
       el('div', { class: 'facts' },
         el('div', { class: 'fact' }, el('span', { text: 'Watchlist covered' }), el('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size })),
@@ -332,9 +355,10 @@
       el('h2', { text: 'How implied value is computed' }),
       el('p', { class: 'sub', text: 'Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand-picked.' }),
       el('div', { class: 'formula' },
-        'implied = round( tvl_usd x ' + m.base_multiple + ' x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x maturity(age) x (1 + 0.03 x extra chains, max 5) x category 0.90 to 1.10 )'
+        'implied = round( tvl_usd x ' + m.base_multiple + ' x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x maturity(age) x (1 + 0.03 x extra chains, max 5) x category 0.90 to 1.10 x share x momentum )'
       ),
-      el('p', { class: 'sub', text: 'TVL, seven-day growth, age, chains and category all come from the snapshot. Maturity rises with age to 1.0 at ' + m.maturity_days + ' days, then decays slowly, floored at ' + m.maturity_min_old + ': a very old run with no token is less likely to launch. An unlisted age uses ' + m.unknown_age_days + ' days. The early radar is every rankable pre-token protocol below the watchlist floor, and the live-token protocols are set aside with their market caps shown.' })
+      el('p', { class: 'sub', text: 'TVL, seven-day growth, age, chains and category all come from the snapshot. Maturity rises with age to 1.0 at ' + m.maturity_days + ' days, then decays slowly, floored at ' + m.maturity_min_old + ': a very old run with no token is less likely to launch. An unlisted age uses ' + m.unknown_age_days + ' days.' }),
+      el('p', { class: 'sub', text: 'The two radar-3 terms compare a protocol only with its own category\u2019s peers, so the board is not TVL order in disguise. Share is the protocol\u2019s slice of its category\u2019s ranked pre-token TVL (1.00 to 1.60): the category leader captures most of the category\u2019s token premium, a small fish in a crowded category splits it. Momentum is growth minus the category\u2019s median seven-day growth (0.80 to 1.30): a protocol outgrowing its peers is gaining share, one lagging them is losing it. The early radar is every rankable pre-token protocol below the watchlist floor, and the live-token protocols are set aside with their market caps shown.' })
     );
   }
 
@@ -366,8 +390,25 @@
         el('div', null, el('span', { text: 'Maturity multiplier' }), el('b', { class: 'num', text: String(row.maturity_multiplier) })),
         el('div', null, el('span', { text: 'Chain multiplier' }), el('b', { class: 'num', text: String(row.chain_multiplier) })),
         el('div', null, el('span', { text: 'Category multiplier' }), el('b', { class: 'num', text: String(row.category_multiplier) })),
+        el('div', null, el('span', { text: 'Category share' }), el('b', { class: 'num', text: String(row.share_multiplier) })),
+        el('div', null, el('span', { text: 'Peer momentum' }), el('b', { class: 'num', text: String(row.momentum_multiplier) })),
         el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
       ),
+      el('div', { class: 'multbars' }, [
+        ['Growth', row.growth_multiplier],
+        ['Maturity', row.maturity_multiplier],
+        ['Chain', row.chain_multiplier],
+        ['Category', row.category_multiplier],
+        ['Share', row.share_multiplier],
+        ['Momentum', row.momentum_multiplier]
+      ].map(function (pair) {
+        var w = Math.max(4, Math.min(100, Math.round(((pair[1] - 0.5) / 1.2) * 100)));
+        return el('div', { class: 'multbar' },
+          el('span', { class: 'multbar-label', text: pair[0] }),
+          el('span', { class: 'multbar-track' }, el('i', { style: 'width:' + w + '%' })),
+          el('span', { class: 'multbar-value num', text: String(pair[1]) })
+        );
+      })),
       el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + fmtUsd(impliedOf(row, DATA.model)) + (impliedOf(row, DATA.model) === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
@@ -386,6 +427,12 @@
     }
   }
 
+  function footer() {
+    return el('footer', { class: 'foot' },
+      el('span', { text: 'Built from the sealed DefiLlama snapshot of ' + DATA.as_of + '. Implied value is an estimate from that snapshot alone, not a price and not investment advice.' })
+    );
+  }
+
   function render() {
     app.textContent = '';
     var shell = el('div', { class: 'shell' });
@@ -394,6 +441,7 @@
     shell.appendChild(controls());
     shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
     if (state.tab === 'pre-token') shell.appendChild(modelPanel());
+    shell.appendChild(footer());
     app.appendChild(shell);
     app.setAttribute('aria-busy', 'false');
     if (!dialog.isConnected) app.appendChild(dialog);
