@@ -1,4 +1,4 @@
-// The token radar's model, v2: one snapshot of the protocol universe in, one ranked board out.
+// The token radar's model, v3: one snapshot of the protocol universe in, one ranked board out.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and every
 // other rankable pre-token protocol below the floor: the early rows the radar exists to find. A
@@ -18,10 +18,21 @@
 //   chainMult  = 1 + 0.03 x min(chains - 1, 5): wider distribution, more users to reward
 //   categoryMult: fee-earning categories (Dexs, Lending, Derivatives) monetise a launch
 //                better than pure infrastructure (Bridge, Oracle); 0.90 to 1.10, never a name
-//   implied    = max(1, round(base x growthMult x maturity x chainMult x categoryMult))
+//   shareMult  = 1 + 0.6 x (tvl_usd / all rankable pre-token TVL in its category):
+//                a token launch is worth more where one protocol already dominates its niche —
+//                the category leader captures most of the category's token premium, while a
+//                small fish in a crowded category splits it. 1.00 to 1.60, from the snapshot alone.
+//   momentumMult = 1 + clamp(growth - the category's median 7d growth, -40, 60) / 100 x 0.5:
+//                a protocol growing faster than its own category's peers is gaining share, not
+//                riding the category's tide; one lagging its peers is losing it. 0.80 to 1.30.
+//   implied    = max(1, round(base x growthMult x maturity x chainMult x categoryMult
+//                x shareMult x momentumMult))
 //
-// The constants are stated in the dashboard and changeable in the model sandbox. No protocol
-// name is ever special-cased: the same function scores every row.
+// The two radar-3 terms are within-category relative value: they compare a protocol only with
+// the peers its own snapshot figures put beside it, so a small-category leader and a peer-beating
+// grower both rise above a mid-table name in a giant category. The constants are stated in the
+// dashboard and changeable in the model sandbox. No protocol name is ever special-cased: the
+// same function scores every row.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -60,6 +71,13 @@ export interface ModelConstants {
   chain_max_extra: number;
   maturity_decay_per_day: number;
   maturity_min_old: number;
+  /** How much of the category-share term counts: shareMult = 1 + share_weight x share. */
+  share_weight: number;
+  /** How much of the peer-relative momentum term counts. */
+  momentum_weight: number;
+  /** Clamp on (growth - category median growth), in percentage points. */
+  momentum_floor: number;
+  momentum_cap: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -75,10 +93,14 @@ export const MODEL: ModelConstants = {
   chain_max_extra: 5,
   maturity_decay_per_day: 0.00008,
   maturity_min_old: 0.8,
+  share_weight: 0.6,
+  momentum_weight: 0.5,
+  momentum_floor: -40,
+  momentum_cap: 60,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 186;
@@ -116,6 +138,8 @@ export interface BoardRow {
     maturity_multiplier: number;
     chain_multiplier: number;
     category_multiplier: number;
+    share_multiplier: number;
+    momentum_multiplier: number;
     age_days: number | null;
   };
   farm_steps: string[];
@@ -138,6 +162,16 @@ export interface RadarRow {
   maturity_multiplier: number;
   chain_multiplier: number;
   category_multiplier: number;
+  share_multiplier: number;
+  momentum_multiplier: number;
+}
+
+/** One category's peer figures, computed from the ranked set alone. */
+export interface CategoryStats {
+  /** Sum of TVL of the ranked pre-token protocols in this category. */
+  total_tvl: number;
+  /** Median 7d growth of the ranked pre-token protocols in this category that report one. */
+  median_growth: number;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -162,6 +196,8 @@ export interface RadarData {
   board_size: number;
   early_size: number;
   live_size: number;
+  /** Peer figures per category, keyed by the category name (null categories read as "Other"). */
+  category_stats: Record<string, CategoryStats>;
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -216,8 +252,49 @@ export function categoryMult(category: string | null): number {
   return 1.0;
 }
 
+/** The category key a protocol's peer figures live under: its category, or "Other". */
+export function categoryKey(category: string | null): string {
+  return category ?? 'Other';
+}
+
+/** Each category's peer figures from the ranked set: total TVL and median 7d growth. */
+export function categoryStats(chosen: SnapshotProtocol[]): Record<string, CategoryStats> {
+  const totals = new Map<string, number>();
+  const growths = new Map<string, number[]>();
+  for (const p of chosen) {
+    const key = categoryKey(p.category);
+    totals.set(key, (totals.get(key) ?? 0) + p.tvl_usd);
+    if (p.change_7d !== null && Number.isFinite(p.change_7d)) {
+      const list = growths.get(key) ?? [];
+      list.push(p.change_7d);
+      growths.set(key, list);
+    }
+  }
+  const stats: Record<string, CategoryStats> = {};
+  for (const [key, total] of totals) {
+    const list = (growths.get(key) ?? []).slice().sort((a, b) => a - b);
+    const median = list.length === 0 ? 0 : list.length % 2 === 1 ? list[(list.length - 1) / 2]! : (list[list.length / 2 - 1]! + list[list.length / 2]!) / 2;
+    stats[key] = { total_tvl: total, median_growth: median };
+  }
+  return stats;
+}
+
+/** Category dominance: the protocol's share of its category's ranked pre-token TVL. */
+export function shareMult(protocol: SnapshotProtocol, stats: Record<string, CategoryStats>, model: ModelConstants): number {
+  const total = stats[categoryKey(protocol.category)]?.total_tvl ?? 0;
+  if (total <= 0) return 1;
+  return 1 + model.share_weight * (protocol.tvl_usd / total);
+}
+
+/** Peer-relative momentum: growth above or below the category's median 7d growth. */
+export function momentumMult(growthPct: number, protocol: SnapshotProtocol, stats: Record<string, CategoryStats>, model: ModelConstants): number {
+  const median = stats[categoryKey(protocol.category)]?.median_growth ?? 0;
+  const rel = Math.min(model.momentum_cap, Math.max(model.momentum_floor, growthPct - median));
+  return 1 + (rel / 100) * model.momentum_weight;
+}
+
 /** The multipliers and the implied value one protocol gets under `model`. */
-export function impliedValue(protocol: SnapshotProtocol, asOf: string, model: ModelConstants): { implied: number; growthPct: number; growthMult: number; maturityMult: number; chainMult: number; categoryMult: number; age: number | null } {
+export function impliedValue(protocol: SnapshotProtocol, asOf: string, model: ModelConstants, stats: Record<string, CategoryStats> = {}): { implied: number; growthPct: number; growthMult: number; maturityMult: number; chainMult: number; categoryMult: number; shareMult: number; momentumMult: number; age: number | null } {
   const age = ageDays(asOf, protocol.listed_at);
   const rawGrowth = finite(protocol.change_7d, 0);
   const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
@@ -225,9 +302,11 @@ export function impliedValue(protocol: SnapshotProtocol, asOf: string, model: Mo
   const mat = maturityMult(age, model);
   const ch = chainMult(protocol.chains, model);
   const cat = categoryMult(protocol.category);
+  const sh = shareMult(protocol, stats, model);
+  const mo = momentumMult(growthPct, protocol, stats, model);
   const base = protocol.tvl_usd * model.base_multiple;
-  const implied = Math.max(1, Math.round(base * growthMult * mat * ch * cat));
-  return { implied, growthPct, growthMult, maturityMult: mat, chainMult: ch, categoryMult: cat, age };
+  const implied = Math.max(1, Math.round(base * growthMult * mat * ch * cat * sh * mo));
+  return { implied, growthPct, growthMult, maturityMult: mat, chainMult: ch, categoryMult: cat, shareMult: sh, momentumMult: mo, age };
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -272,8 +351,10 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     .slice(0, EARLY_ROWS);
   for (const p of early) chosen.set(p.slug, p);
 
+  // Peer figures come from the ranked set itself, computed once, before any row is scored.
+  const stats = categoryStats([...chosen.values()]);
   const scored = [...chosen.values()].map((p) => {
-    const v = impliedValue(p, snapshot.as_of, model);
+    const v = impliedValue(p, snapshot.as_of, model, stats);
     return { p, ...v };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
@@ -299,6 +380,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       maturity_multiplier: round4(s.maturityMult),
       chain_multiplier: round4(s.chainMult),
       category_multiplier: round4(s.categoryMult),
+      share_multiplier: round4(s.shareMult),
+      momentum_multiplier: round4(s.momentumMult),
       age_days: s.age,
     },
     farm_steps: farmSteps(s.p, s.age).map(stepText),
@@ -455,6 +538,8 @@ export function radarRow(row: BoardRow): RadarRow {
     maturity_multiplier: row.model.maturity_multiplier,
     chain_multiplier: row.model.chain_multiplier,
     category_multiplier: row.model.category_multiplier,
+    share_multiplier: row.model.share_multiplier,
+    momentum_multiplier: row.model.momentum_multiplier,
   };
 }
 
@@ -473,6 +558,18 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     board_size: board.length,
     early_size: early,
     live_size: live.length,
+    category_stats: categoryStats(board.map((r) => ({
+      slug: r.slug,
+      name: r.name,
+      category: r.category,
+      chains: r.chains,
+      tvl_usd: r.tvl_usd,
+      change_7d: r.change_7d,
+      mcap_usd: r.mcap_usd,
+      listed_at: r.listed_at,
+      gecko_id: r.gecko_id,
+      symbol: r.symbol,
+    }))),
     rows: board.map(radarRow),
     live,
   };
